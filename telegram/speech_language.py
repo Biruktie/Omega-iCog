@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import logging
 import re
+import threading
+from time import monotonic
 
 from text_splitter import split_for_telegram
 
@@ -110,6 +112,12 @@ def _language(code):
     return {"nb": "no", "nn": "no"}.get(code, code)
 
 
+def google_tts_language(code):
+    """Convert a normalized language code to a Google TTS language code."""
+    code = _language(code)
+    return {"he": "iw", "fil": "tl"}.get(code, code)
+
+
 def _present(text, script):
     pattern = _SCRIPTS[script]
     return re.search(pattern if script in _IDEOGRAPHIC_SCRIPTS else pattern + "{2,}", text)
@@ -157,57 +165,146 @@ def _segments(text):
     return segments
 
 
-@lru_cache(maxsize=1)
+_available_voices_cache = None
+_available_voices_lock = threading.Lock()
+_available_voices_retry_after = 0.0
+
+VOICE_CATALOGUE_RETRY_COOLDOWN = 30
+
+
 def available_voices():
-    """Cache successful catalogue requests; a failed request can be retried."""
-    import edge_tts
+    """Load Edge's voice catalogue, caching successes only for retries after outages."""
+    global _available_voices_cache, _available_voices_retry_after
 
-    async def fetch():
-        return await asyncio.wait_for(edge_tts.list_voices(), timeout=10)
+    with _available_voices_lock:
+        if _available_voices_cache is not None:
+            return _available_voices_cache
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(fetch())
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, fetch()).result()
+        if monotonic() < _available_voices_retry_after:
+            return []
+
+        try:
+            import edge_tts
+
+            async def fetch():
+                return await asyncio.wait_for(edge_tts.list_voices(), timeout=10)
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                voices = asyncio.run(fetch())
+            else:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    voices = pool.submit(asyncio.run, fetch()).result()
+
+            if voices:
+                _available_voices_cache = voices
+                _available_voices_retry_after = 0.0
+            else:
+                _available_voices_retry_after = monotonic() + VOICE_CATALOGUE_RETRY_COOLDOWN
+
+            return voices or []
+
+        except Exception as exc:
+            _available_voices_retry_after = monotonic() + VOICE_CATALOGUE_RETRY_COOLDOWN
+
+            logger.warning(
+                "Could not load Edge TTS voice catalogue: %s", exc
+            )
+            return []
+
+
+def _clear_available_voices_cache():
+    global _available_voices_cache, _available_voices_retry_after
+
+    with _available_voices_lock:
+        _available_voices_cache = None
+        _available_voices_retry_after = 0.0
+
+
+available_voices.cache_clear = _clear_available_voices_cache
 
 
 def select_voice(language, configured_voice):
     # Keep the configured voice for its own language and uncertain text.
     if language is None or _language(language) == _language(configured_voice):
         return configured_voice
+
     language = _language(language)
     voices = available_voices()
-    gender = next((voice.get("Gender") for voice in voices
-                   if voice.get("ShortName") == configured_voice), None)
+
+    if not voices:
+        logger.warning(
+            "Edge TTS voice catalogue unavailable; using configured voice %s",
+            configured_voice,
+        )
+        return configured_voice
+
+    gender = next(
+        (
+            voice.get("Gender")
+            for voice in voices
+            if voice.get("ShortName") == configured_voice
+        ),
+        None,
+    )
+
     if gender not in ("Female", "Male"):
-        raise ValueError(f"Cannot determine gender of configured voice {configured_voice}")
+        raise ValueError(
+            f"Cannot determine gender of configured voice: {configured_voice!r}"
+        )
+
     candidates = sorted(
-        voice["ShortName"] for voice in voices
-        if _language(voice.get("Locale", "")) == _language(language)
+        voice["ShortName"]
+        for voice in voices
+        if _language(voice.get("Locale", "")) == language
         and voice.get("ShortName")
         and voice.get("Gender") == gender
     )
+
     if not candidates:
         logger.warning(
             "No %s speech voice for detected language %s; using configured voice %s",
-            gender.lower(), language, configured_voice,
+            gender.lower(),
+            language,
+            configured_voice,
         )
         return configured_voice
+
     preferred = PREFERRED_VOICES.get(language)
     if preferred in candidates:
         return preferred
+
     locale = PREFERRED_LOCALES.get(language, f"{language}-{language.upper()}")
-    return next((voice for voice in candidates if voice.startswith(locale + "-")), candidates[0])
+    return next(
+        (voice for voice in candidates if voice.startswith(locale + "-")),
+        candidates[0],
+    )
 
 
-@lru_cache(maxsize=64)
 def validated_voice(configured_voice):
-    """Cache successful validation only; catalogue outages are not typos."""
-    if any(v.get("ShortName") == configured_voice for v in available_voices()):
+    """Validate the configured voice against Edge's cached voice catalogue."""
+    voices = available_voices()
+
+    # Do not reject a configured voice when the catalogue is unavailable.
+    if not voices:
+        logger.warning(
+            "Edge TTS voice catalogue unavailable; retaining configured voice %r",
+            configured_voice,
+        )
         return configured_voice
-    logger.warning("Unknown configured voice %r; using %s", configured_voice, DEFAULT_VOICE)
+
+    if any(
+        voice.get("ShortName") == configured_voice
+        for voice in voices
+    ):
+        return configured_voice
+
+    logger.warning(
+        "Unknown configured voice %r; using %s",
+        configured_voice,
+        DEFAULT_VOICE,
+    )
     return DEFAULT_VOICE
 
 

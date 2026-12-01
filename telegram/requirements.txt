@@ -17,6 +17,7 @@ openai>=1.0.0
 PyYAML>=6.0
 requests>=2.31.0
 edge-tts>=7.2.8
+gTTS>=2.5.4
 fpdf2==2.8.1
 # fpdf2 depends on fonttools already; the plugin also imports it directly to
 # check which characters the PDF font can draw.

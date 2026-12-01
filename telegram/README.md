@@ -159,6 +159,12 @@ Voice precedence is runtime `EDGE_TTS_VOICE=...`, then environment
 are passed to the container from the env file, and both have to survive core's
 entrypoint. Restart after changing the voice.
 
+Speech synthesis uses **Edge TTS first**, with automatic fallback to **Google TTS** if Edge synthesis fails, times out, or returns empty audio. If the voice catalogue is unavailable, the configured Edge voice is retained so synthesis can still proceed.
+
+No provider-selection configuration is required. The fallback happens automatically.
+
+The `EDGE_TTS_VOICE` setting can still be used to configure the preferred Edge TTS voice.
+
 - The whole reply's main language selects the reply voice, preserving configured
   gender. A sentence written mostly in a script that voice cannot read, such as
   Russian or Chinese inside an English reply, gets a voice of its own language in
